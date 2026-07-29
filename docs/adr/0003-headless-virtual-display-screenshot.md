@@ -13,14 +13,19 @@ To replicate this browser-agent capability for Python Tkinter applications:
 
 ## Decision
 
-Adopt **Headless Virtual Display Screenshot Architecture** (using `pyvirtualdisplay` / `Xvfb` backend):
+Adopt a **Unified Headless Virtual Display Screenshot Architecture** (using `pyvirtualdisplay` / `Xvfb` backend with PIL Auto-Smart Cropping), superceding complex OS-specific compositor APIs (AppKit/Quartz and win32gui/PrintWindow):
 
-1. **Automatic Headless Mode**: Whenever `--screenshot` is passed to the `dump` command, the inspector automatically spawns a virtual X11 display buffer (`pyvirtualdisplay.Display(visible=False)`). The target Tkinter app connects to this virtual display (`DISPLAY=:99`), rendering purely in memory without popping up any window on the physical desktop.
-2. **Settling Delay**: Add a `--delay <ms>` option (default: 0). Before taking the screenshot, the inspector runs `root.update_idletasks()` and `root.update()` periodically while sleeping for specified milliseconds to allow layout passes, timers, and async updates to finish.
-3. **Graceful Fallback**: If `pyvirtualdisplay` / `Xvfb` is not installed on the system, print an actionable warning to stderr (`pip install pyvirtualdisplay`, `apt install xvfb`) and fall back to native Window-Specific / PIL screenshot (ADR 0002).
+1. **Automatic Headless Execution**: Whenever `--screenshot` is passed to `dump`, the inspector spawns a virtual X11 display buffer (`pyvirtualdisplay.Display(visible=False)`). The target Tkinter app connects to this virtual display (`DISPLAY=:99`), rendering purely in memory without popping up any window on the physical desktop.
+2. **Auto-Smart Bounding Crop**: The skill automatically detects the window geometry via `root.winfo_rootx()`, `root.winfo_rooty()`, `root.winfo_width()`, and `root.winfo_height()`. If valid dimensions exist (`width > 1`, `height > 1`), it crops the captured virtual framebuffer to the exact window bounds automatically; otherwise, it returns the full virtual display image.
+3. **Simplified 2-Tier Fallback**:
+   - **Tier 1 (Headless)**: `pyvirtualdisplay` (`Xvfb`) + PIL Image capture + Auto-Smart Crop (no visible window).
+   - **Tier 2 (Fallback)**: Standard PIL `ImageGrab` / `screencapture` fallback if `xvfb` or `pyvirtualdisplay` is absent.
+   - Platform-specific binding code (macOS Quartz / Windows `PrintWindow`) is removed to ensure code maintainability.
+4. **Settling Delay**: `--delay <ms>` (default: 0) flushes `root.update_idletasks()` and `root.update()` over the requested duration before capturing pixels.
 
 ## Consequences
 
 - Tkinter screenshotting becomes 100% headless (like Playwright), working identically on headless CI servers, SSH sessions, and background agent loops.
-- No OS windows pop up or steal focus during agent inspection.
-- Requires `pyvirtualdisplay` (pip) and `xvfb` (system package) on systems where headless rendering is desired. Absence falls back gracefully to ADR 0002.
+- Eliminates 100+ lines of platform-specific C-extension / Win32 / Quartz binding code, improving inspector stability and testability.
+- Auto-smart crop ensures crisp, window-only PNG artifacts without manual configuration.
+- Requires `pyvirtualdisplay` (pip) and `xvfb` (system package) for headless mode; falls back gracefully to standard PIL capture if absent.

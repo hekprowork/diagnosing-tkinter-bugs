@@ -25,7 +25,7 @@ A screenshot strategy that captures **only the target Tkinter window's pixels** 
 - **Linux / X11**: Falls back to full-screen PIL `ImageGrab` because `xwd -id` reliability is window-manager-dependent and cannot be guaranteed.
 
 ### Headless Virtual Display Screenshot (Headless 虛擬顯示器截圖)
-A browser-like headless screenshot architecture (inspired by Playwright / Chrome DevTools Protocol). The Tkinter application is spawned inside a virtual X11 framebuffer (`pyvirtualdisplay` / `Xvfb`). The application renders entirely in memory without creating any visible OS window on the physical monitor, and pixels are read directly from the virtual framebuffer after an optional event-loop delay (`--delay`).
+A browser-like headless screenshot architecture (inspired by Playwright / Chrome DevTools Protocol). The Tkinter application is spawned inside a virtual X11 framebuffer (`pyvirtualdisplay` / `Xvfb`). The application renders entirely in memory without creating any visible OS window on the physical monitor. Pixels are read directly from the virtual framebuffer after an optional event-loop delay (`--delay`), and automatically cropped to the window bounds (`root.winfo_geometry()`) if valid geometry is present.
 
 ### Main Loop Blocking (主執行緒阻塞)
 A state where long-running synchronous code runs directly on the Tkinter main GUI thread (`root.mainloop()`), causing the user interface to freeze or become unresponsive.
