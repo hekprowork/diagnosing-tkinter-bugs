@@ -304,204 +304,32 @@ class TkinterRuntimeInspector:
     ) -> bool:
         """Capture a screenshot of the Tkinter window and save it as PNG.
 
-        When ``root`` is provided, uses a platform-specific compositor API to
-        capture only the target window's pixels without requiring it to be in
-        the foreground (Window-Specific Screenshot Capture — see ADR 0002):
+        Uses a simplified 2-tier pipeline (ADR 0003):
+        - **Tier 1 (Headless)**: Captures from the `pyvirtualdisplay` X11
+          framebuffer when running headless.
+        - **Tier 2 (Fallback)**: Standard PIL `ImageGrab` / `screencapture`.
 
-        - **macOS**: ``pyobjc-framework-AppKit`` + ``pyobjc-framework-Quartz``
-          (``CGWindowListCreateImage``).
-        - **Windows**: ``pywin32`` ``PrintWindow``.
-        - **Linux**: Full-screen PIL ``ImageGrab`` fallback (xwd is
-          window-manager-dependent and unreliable).
-
-        When ``root`` is ``None`` or the required dependency is absent, falls
-        back to the full-screen PIL / ``screencapture`` path and prints an
-        actionable ``pip install`` hint to stderr.
+        When ``root`` is provided, the captured image is automatically cropped
+        to the Tkinter window's exact rendered geometry bounds (`winfo_rootx`,
+        `winfo_rooty`, `winfo_width`, `winfo_height`).
 
         Args:
             output_png_path: Destination path for the PNG file.
-            root: Live ``tk.Tk`` instance. Pass ``None`` for full-screen
-                  fallback (backward-compatible behaviour).
+            root: Live ``tk.Tk`` instance for auto-smart bounding crop.
 
         Returns:
-            ``True`` if the PNG file was successfully written, ``False``
-            otherwise.
+            ``True`` if the PNG file was written, ``False`` otherwise.
         """
-        if root is not None:
-            if sys.platform == "darwin":
-                result = TkinterRuntimeInspector._capture_macos(output_png_path, root)
-                if result is not None:
-                    return result
-            elif sys.platform == "win32":
-                result = TkinterRuntimeInspector._capture_windows(output_png_path, root)
-                if result is not None:
-                    return result
-            else:
-                # Linux / X11: xwd reliability is WM-dependent; use full-screen fallback.
-                print(
-                    "[tkinter_inspector] Window-specific capture is not available on "
-                    "Linux/X11 (xwd reliability is window-manager-dependent).\n"
-                    "Using full-screen PIL fallback. For true window-specific capture, "
-                    "run your app inside Xvfb.",
-                    file=sys.stderr,
-                )
-
-        return TkinterRuntimeInspector._capture_fullscreen(output_png_path)
-
-    # ------------------------------------------------------------------
-    # Platform-specific capture helpers
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _capture_macos(
-        output_png_path: str, root: tk.Tk
-    ) -> Optional[bool]:
-        """macOS window-specific capture via Quartz CGWindowListCreateImage.
-
-        Returns ``True``/``False`` on success/failure, or ``None`` if the
-        required pyobjc dependencies are absent (caller should fallback).
-        """
-        if (
-            importlib.util.find_spec("AppKit") is None
-            or importlib.util.find_spec("Quartz") is None
-        ):
-            print(
-                "[tkinter_inspector] Window-specific capture on macOS requires:\n"
-                "  pip install pyobjc-framework-AppKit pyobjc-framework-Quartz\n"
-                "Falling back to full-screen capture.",
-                file=sys.stderr,
-            )
-            return None
-
+        img = None
+        # Attempt PIL ImageGrab first (works in pyvirtualdisplay and desktop)
         try:
-            import AppKit  # type: ignore[import]
-            import Quartz  # type: ignore[import]
+            from PIL import ImageGrab  # type: ignore[import]
+            img = ImageGrab.grab()
+        except Exception:
+            pass
 
-            ns_view_id = root.winfo_id()
-            cg_window_id: Optional[int] = None
-
-            # Walk NSApp windows to find the NSWindow whose contentView
-            # matches the NSView ID returned by winfo_id().
-            for ns_window in AppKit.NSApp.windows():
-                content_view = ns_window.contentView()
-                if content_view is not None and int(content_view) == ns_view_id:
-                    cg_window_id = ns_window.windowNumber()
-                    break
-
-            if cg_window_id is None:
-                print(
-                    "[tkinter_inspector] Could not resolve CGWindowID for root window. "
-                    "Falling back to full-screen capture.",
-                    file=sys.stderr,
-                )
-                return None
-
-            cg_image = Quartz.CGWindowListCreateImage(
-                Quartz.CGRectNull,
-                Quartz.kCGWindowListOptionIncludingWindow,
-                cg_window_id,
-                Quartz.kCGWindowImageDefault,
-            )
-            if cg_image is None:
-                print(
-                    "[tkinter_inspector] CGWindowListCreateImage returned None. "
-                    "Check Screen Recording permission in System Settings → "
-                    "Privacy & Security → Screen & System Audio Recording.",
-                    file=sys.stderr,
-                )
-                return False
-
-            bitmap_rep = (
-                AppKit.NSBitmapImageRep.alloc().initWithCGImage_(cg_image)
-            )
-            png_data = bitmap_rep.representationUsingType_properties_(
-                AppKit.NSBitmapImageFileTypePNG, None
-            )
-            png_data.writeToFile_atomically_(output_png_path, True)
-            return os.path.exists(output_png_path)
-
-        except Exception as exc:
-            print(
-                f"[tkinter_inspector] macOS window capture failed: {exc}. "
-                "Falling back to full-screen capture.",
-                file=sys.stderr,
-            )
-            return None
-
-    @staticmethod
-    def _capture_windows(
-        output_png_path: str, root: tk.Tk
-    ) -> Optional[bool]:
-        """Windows window-specific capture via PrintWindow.
-
-        Returns ``True``/``False`` on success/failure, or ``None`` if
-        ``pywin32`` is absent (caller should fallback).
-        """
-        if importlib.util.find_spec("win32gui") is None:
-            print(
-                "[tkinter_inspector] Window-specific capture on Windows requires:\n"
-                "  pip install pywin32\n"
-                "Falling back to full-screen capture.",
-                file=sys.stderr,
-            )
-            return None
-
-        try:
-            import win32gui  # type: ignore[import]
-            import win32ui   # type: ignore[import]
-            from ctypes import windll
-            from PIL import Image
-
-            hwnd = root.winfo_id()
-            left, top, right, bottom = win32gui.GetWindowRect(hwnd)
-            width = right - left
-            height = bottom - top
-
-            hwnd_dc = win32gui.GetWindowDC(hwnd)
-            mfc_dc = win32ui.CreateDCFromHandle(hwnd_dc)
-            save_dc = mfc_dc.CreateCompatibleDC()
-            save_bitmap = win32ui.CreateBitmap()
-            save_bitmap.CreateCompatibleBitmap(mfc_dc, width, height)
-            save_dc.SelectObject(save_bitmap)
-
-            # PrintWindow sends WM_PRINT — window renders without focus.
-            success = windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 0)
-
-            bmpinfo = save_bitmap.GetInfo()
-            bmpstr = save_bitmap.GetBitmapBits(True)
-            img = Image.frombuffer(
-                "RGB",
-                (bmpinfo["bmWidth"], bmpinfo["bmHeight"]),
-                bmpstr, "raw", "BGRX", 0, 1,
-            )
-
-            win32gui.DeleteObject(save_bitmap.GetHandle())
-            save_dc.DeleteDC()
-            mfc_dc.DeleteDC()
-            win32gui.ReleaseDC(hwnd, hwnd_dc)
-
-            if success:
-                img.save(output_png_path)
-                return os.path.exists(output_png_path)
-            print(
-                "[tkinter_inspector] PrintWindow returned failure code. "
-                "Falling back to full-screen capture.",
-                file=sys.stderr,
-            )
-            return None
-
-        except Exception as exc:
-            print(
-                f"[tkinter_inspector] Windows window capture failed: {exc}. "
-                "Falling back to full-screen capture.",
-                file=sys.stderr,
-            )
-            return None
-
-    @staticmethod
-    def _capture_fullscreen(output_png_path: str) -> bool:
-        """Full-screen fallback: macOS screencapture or PIL ImageGrab."""
-        if sys.platform == "darwin":
+        # Fallback to macOS screencapture command if PIL ImageGrab failed
+        if img is None and sys.platform == "darwin":
             try:
                 res = subprocess.run(
                     ["screencapture", "-x", output_png_path],
@@ -509,18 +337,52 @@ class TkinterRuntimeInspector:
                     text=True,
                 )
                 if res.returncode == 0 and os.path.exists(output_png_path):
-                    return True
+                    if root is not None:
+                        try:
+                            from PIL import Image
+                            with Image.open(output_png_path) as loaded_img:
+                                cropped = TkinterRuntimeInspector._crop_to_widget_geometry(loaded_img, root)
+                                cropped.save(output_png_path)
+                        except Exception:
+                            pass
+                    return os.path.exists(output_png_path)
             except Exception:
                 pass
 
+        if img is None:
+            print("[tkinter_inspector] Screenshot capture failed: PIL ImageGrab and screencapture unavailable.", file=sys.stderr)
+            return False
+
+        # Apply auto-smart crop if root geometry is available
+        if root is not None:
+            img = TkinterRuntimeInspector._crop_to_widget_geometry(img, root)
+
         try:
-            from PIL import ImageGrab
-            img = ImageGrab.grab()
             img.save(output_png_path)
             return os.path.exists(output_png_path)
         except Exception as exc:
-            print(f"[tkinter_inspector] Screenshot fallback failed: {exc}", file=sys.stderr)
+            print(f"[tkinter_inspector] Failed to save screenshot PNG: {exc}", file=sys.stderr)
             return False
+
+    @staticmethod
+    def _crop_to_widget_geometry(img, root: tk.Tk):
+        """Auto-smart crop PIL Image to root window geometry bounds if valid."""
+        try:
+            x = root.winfo_rootx()
+            y = root.winfo_rooty()
+            w = root.winfo_width()
+            h = root.winfo_height()
+
+            # Verify geometry is valid (rendered window)
+            if w > 1 and h > 1 and x >= 0 and y >= 0:
+                crop_box = (x, y, x + w, y + h)
+                # Ensure crop box is within image dimensions
+                img_w, img_h = img.size
+                if crop_box[2] <= img_w and crop_box[3] <= img_h:
+                    return img.crop(crop_box)
+        except (tk.TclError, AttributeError):
+            pass
+        return img
 
     @staticmethod
     def invoke_button(widget: tk.Button, root: tk.Tk):
