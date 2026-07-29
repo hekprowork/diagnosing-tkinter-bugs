@@ -16,7 +16,13 @@ The capability of the inspector harness to programmatically drive a Tkinter appl
 ### Visual UI Debugging (畫面診斷)
 The process of inspecting and validating the rendered visual layout of a Tkinter application using a hybrid technique:
 1. **Geometry Tree Dump**: Extracting hierarchical widget metrics via `winfo_children()`, `winfo_geometry()`, `winfo_viewable()`, `pack_info()`, and `grid_info()`.
-2. **Window Screenshot Snapshot**: Capturing visual PNG image artifacts of the running Tkinter window (using native Mac `screencapture` or PIL `ImageGrab`) to visually verify layout alignment, styling, and rendering correctness.
+2. **Window Screenshot Snapshot**: Capturing a visual PNG image artifact of the running Tkinter window to visually verify layout alignment, styling, and rendering correctness. See _Window-Specific Screenshot Capture_.
+
+### Window-Specific Screenshot Capture (視窗指定截圖)
+A screenshot strategy that captures **only the target Tkinter window's pixels** by using the OS compositor or window system directly, without requiring the window to be in the foreground. The native window handle is obtained from `root.winfo_id()`. Platform behaviour:
+- **macOS**: Uses `pyobjc-framework-AppKit` to walk NSView → NSWindow → `windowNumber()` (CGWindowID), then `pyobjc-framework-Quartz` `CGWindowListCreateImage` to composite the window from the GPU.
+- **Windows**: Uses `pywin32` `PrintWindow(hwnd)` to send `WM_PRINT` to the window, rendering it into a bitmap without focus.
+- **Linux / X11**: Falls back to full-screen PIL `ImageGrab` because `xwd -id` reliability is window-manager-dependent and cannot be guaranteed.
 
 ### Main Loop Blocking (主執行緒阻塞)
 A state where long-running synchronous code runs directly on the Tkinter main GUI thread (`root.mainloop()`), causing the user interface to freeze or become unresponsive.
