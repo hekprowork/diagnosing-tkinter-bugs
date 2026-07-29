@@ -30,40 +30,58 @@ class TkinterASTVisitor(ast.NodeVisitor):
         self.in_loop: bool = False
 
     def visit_Assign(self, node: ast.Assign):
-        # Track widget instantiations: e.g. btn = tk.Button(frame1, ...)
-        if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            widget_name = node.targets[0].id
-            if isinstance(node.value, ast.Call):
-                parent_name = self._extract_parent_from_call(node.value)
-                if parent_name:
-                    self.widget_parents[widget_name] = parent_name
+        # Track widget instantiations for both plain names and attribute targets.
+        # Handles: btn = tk.Button(frame) AND self.btn = tk.Button(self.frame)
+        if len(node.targets) != 1:
+            self.generic_visit(node)
+            return
 
-                # Check PhotoImage local variable assignment
+        target = node.targets[0]
+        if isinstance(target, ast.Name):
+            widget_key = target.id
+        elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+            widget_key = f"{target.value.id}.{target.attr}"
+        else:
+            self.generic_visit(node)
+            return
+
+        if isinstance(node.value, ast.Call):
+            parent_name = self._extract_parent_from_call(node.value)
+            if parent_name:
+                self.widget_parents[widget_key] = parent_name
+
+            # Check PhotoImage local variable assignment (plain names only — attributes are safe)
+            if isinstance(target, ast.Name):
                 func_name = self._extract_func_name(node.value)
                 if "PhotoImage" in func_name:
                     lineno = getattr(node, 'lineno', 0)
                     self.issues.append({
                         "type": "PHOTOIMAGE_GC_WARNING",
                         "severity": "WARNING",
-                        "description": f"PhotoImage assigned to local variable '{widget_name}' at line {lineno}. Ensure reference is kept on an attribute.",
+                        "description": f"PhotoImage assigned to local variable '{widget_key}' at line {lineno}. Ensure reference is kept on an attribute.",
                         "lines": [lineno],
                         "suggestion": "Assign PhotoImage instance to an attribute on self or widget (e.g. self.image = img or label.image = img)."
                     })
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call):
-        # Check geometry manager calls: btn.pack() or tk.Button(frame).grid()
+        # Check geometry manager calls: btn.pack(), self.btn.pack(), or tk.Button(frame).grid()
         if isinstance(node.func, ast.Attribute):
             method_name = node.func.attr
             if method_name in ('pack', 'grid'):
                 parent_var = "root"
-                # Case 1: btn.pack()
-                if isinstance(node.func.value, ast.Name):
-                    widget_var = node.func.value.id
-                    parent_var = self.widget_parents.get(widget_var, "root")
-                # Case 2: tk.Button(frame).pack() (chained call)
-                elif isinstance(node.func.value, ast.Call):
-                    extracted_parent = self._extract_parent_from_call(node.func.value)
+                receiver = node.func.value
+                # Case 1: plain name — btn.pack()
+                if isinstance(receiver, ast.Name):
+                    widget_key = receiver.id
+                    parent_var = self.widget_parents.get(widget_key, "root")
+                # Case 2: attribute receiver — self.btn.pack()
+                elif isinstance(receiver, ast.Attribute) and isinstance(receiver.value, ast.Name):
+                    widget_key = f"{receiver.value.id}.{receiver.attr}"
+                    parent_var = self.widget_parents.get(widget_key, "root")
+                # Case 3: chained call — tk.Button(frame).pack()
+                elif isinstance(receiver, ast.Call):
+                    extracted_parent = self._extract_parent_from_call(receiver)
                     if extracted_parent:
                         parent_var = extracted_parent
 
@@ -111,11 +129,27 @@ class TkinterASTVisitor(ast.NodeVisitor):
 
     @staticmethod
     def _extract_parent_from_call(call_node: ast.Call) -> Optional[str]:
-        if call_node.args and isinstance(call_node.args[0], ast.Name):
-            return call_node.args[0].id
+        """Extract parent container name from a widget constructor call.
+
+        Handles plain names (``frame``) and attribute references (``self.frame``)
+        in both positional args and the ``master`` keyword argument.
+        """
+        def _name_from_node(node: ast.expr) -> Optional[str]:
+            if isinstance(node, ast.Name):
+                return node.id
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+                return f"{node.value.id}.{node.attr}"
+            return None
+
+        if call_node.args:
+            result = _name_from_node(call_node.args[0])
+            if result:
+                return result
         for kw in call_node.keywords:
-            if kw.arg == "master" and isinstance(kw.value, ast.Name):
-                return kw.value.id
+            if kw.arg == "master":
+                result = _name_from_node(kw.value)
+                if result:
+                    return result
         return None
 
     @staticmethod
@@ -204,19 +238,30 @@ class TkinterRuntimeInspector:
         except (tk.TclError, AttributeError):
             pass
 
-        # Extract control variables with native JSON types
+        # Extract control variables with native JSON types.
+        # Boolean-producing widget classes (Checkbutton, Radiobutton) bind to
+        # option "variable"; their Tcl BooleanVar may return a native Python int
+        # (0 or 1) when already bridged by tkinter, or a string "True"/"False".
+        _BOOLEAN_WIDGETS = {"Checkbutton", "Radiobutton"}
+        widget_class = widget.winfo_class()
         for var_prop in ("textvariable", "variable"):
             try:
                 var_name = widget.cget(var_prop)
                 if var_name:
                     raw_val = widget.tk.globalgetvar(var_name)
                     typed_val: Any = raw_val
-                    if isinstance(raw_val, str):
-                        if raw_val.isdigit():
+                    is_bool_widget = (var_prop == "variable" and widget_class in _BOOLEAN_WIDGETS)
+                    if is_bool_widget:
+                        # Native int bridge (0/1) or string "True"/"False"/"0"/"1"
+                        if isinstance(raw_val, int):
+                            typed_val = bool(raw_val)
+                        elif isinstance(raw_val, str) and raw_val in ("0", "1", "True", "False"):
+                            typed_val = raw_val not in ("0", "False")
+                    elif isinstance(raw_val, str):
+                        # Try int first (handles negative integers), then float, then str
+                        try:
                             typed_val = int(raw_val)
-                        elif raw_val in ("True", "False"):
-                            typed_val = (raw_val == "True")
-                        else:
+                        except ValueError:
                             try:
                                 typed_val = float(raw_val)
                             except ValueError:
