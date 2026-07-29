@@ -551,6 +551,64 @@ class TkinterRuntimeInspector:
         root.update()
         return True
 
+    @staticmethod
+    def flush_event_loop(root: tk.Tk, delay_ms: int = 0):
+        """Flush Tkinter idletasks/events and wait for delay_ms to allow pending timers and layouts to settle."""
+        import time
+        root.update_idletasks()
+        root.update()
+        if delay_ms > 0:
+            deadline = time.time() + (delay_ms / 1000.0)
+            while time.time() < deadline:
+                time.sleep(0.02)
+                try:
+                    root.update_idletasks()
+                    root.update()
+                except tk.TclError:
+                    break
+
+
+class VirtualDisplayContext:
+    """Context manager for pyvirtualdisplay / Xvfb headless virtual display rendering."""
+
+    def __init__(self, enabled: bool = True):
+        self.enabled = enabled
+        self._display = None
+
+    def __enter__(self):
+        if not self.enabled:
+            return self
+
+        if importlib.util.find_spec("pyvirtualdisplay") is None:
+            print(
+                "[tkinter_inspector] Headless virtual display requires:\n"
+                "  pip install pyvirtualdisplay\n"
+                "  (and system package 'xvfb')\n"
+                "Falling back to native display mode.",
+                file=sys.stderr,
+            )
+            return self
+
+        try:
+            from pyvirtualdisplay import Display  # type: ignore[import]
+            self._display = Display(visible=False, size=(1024, 768))
+            self._display.start()
+        except Exception as exc:
+            print(
+                f"[tkinter_inspector] Failed to start virtual display: {exc}. "
+                "Falling back to native display mode.",
+                file=sys.stderr,
+            )
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._display is not None:
+            try:
+                self._display.stop()
+            except Exception:
+                pass
+        return False
+
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -579,6 +637,13 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         metavar="OUTPUT_PNG",
         default=None,
         help="Also capture a window-specific screenshot and save to OUTPUT_PNG",
+    )
+    dump_p.add_argument(
+        "--delay",
+        metavar="MS",
+        type=int,
+        default=0,
+        help="Delay in milliseconds to flush event loop before dump/screenshot (default: 0)",
     )
 
     return parser
@@ -622,42 +687,45 @@ def main():
                 )
                 sys.exit(1)
 
-            module = importlib.util.module_from_spec(spec)
-            orig_mainloop = tk.Tk.mainloop
-            tk.Tk.mainloop = lambda self: None  # type: ignore[method-assign]
+            use_vdisplay = bool(args.screenshot)
+            with VirtualDisplayContext(enabled=use_vdisplay):
+                module = importlib.util.module_from_spec(spec)
+                orig_mainloop = tk.Tk.mainloop
+                tk.Tk.mainloop = lambda self: None  # type: ignore[method-assign]
 
-            try:
-                spec.loader.exec_module(module)
-                root = getattr(module, "root", None)
-                if root is None:
-                    for obj in module.__dict__.values():
-                        if isinstance(obj, tk.Tk):
-                            root = obj
-                            break
+                try:
+                    spec.loader.exec_module(module)
+                    root = getattr(module, "root", None)
+                    if root is None:
+                        for obj in module.__dict__.values():
+                            if isinstance(obj, tk.Tk):
+                                root = obj
+                                break
 
-                if root is not None:
-                    dom_tree = TkinterRuntimeInspector.dump_root(root)
-                    print(json.dumps({"widget_tree": dom_tree}, indent=2, ensure_ascii=False))
+                    if root is not None:
+                        TkinterRuntimeInspector.flush_event_loop(root, delay_ms=args.delay)
+                        dom_tree = TkinterRuntimeInspector.dump_root(root)
+                        print(json.dumps({"widget_tree": dom_tree}, indent=2, ensure_ascii=False))
 
-                    if args.screenshot:
-                        ok = TkinterRuntimeInspector.capture_window_screenshot(
-                            args.screenshot, root=root
-                        )
-                        if not ok:
-                            print(
-                                f"[tkinter_inspector] Screenshot was not written to '{args.screenshot}'.",
-                                file=sys.stderr,
+                        if args.screenshot:
+                            ok = TkinterRuntimeInspector.capture_window_screenshot(
+                                args.screenshot, root=root
                             )
-                else:
-                    print(
-                        json.dumps(
-                            {"error": "No tk.Tk instance found in target file"},
-                            indent=2,
-                            ensure_ascii=False,
+                            if not ok:
+                                print(
+                                    f"[tkinter_inspector] Screenshot was not written to '{args.screenshot}'.",
+                                    file=sys.stderr,
+                                )
+                    else:
+                        print(
+                            json.dumps(
+                                {"error": "No tk.Tk instance found in target file"},
+                                indent=2,
+                                ensure_ascii=False,
+                            )
                         )
-                    )
-            finally:
-                tk.Tk.mainloop = orig_mainloop  # type: ignore[method-assign]
+                finally:
+                    tk.Tk.mainloop = orig_mainloop  # type: ignore[method-assign]
 
     except SyntaxError as syn_err:
         print(
