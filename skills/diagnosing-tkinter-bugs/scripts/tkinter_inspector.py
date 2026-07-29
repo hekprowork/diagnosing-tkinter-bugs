@@ -366,16 +366,28 @@ class TkinterRuntimeInspector:
 
     @staticmethod
     def _crop_to_widget_geometry(img, root: tk.Tk):
-        """Auto-smart crop PIL Image to root window geometry bounds if valid."""
+        """Auto-smart crop PIL Image to root window geometry bounds, taking High-DPI/Retina scale factors into account."""
         try:
             x = root.winfo_rootx()
             y = root.winfo_rooty()
             w = root.winfo_width()
             h = root.winfo_height()
 
+            # Calculate High-DPI / Retina pixel ratio
+            try:
+                scale = max(1.0, round(root.winfo_fpixels("1i") / 72.0, 2))
+            except Exception:
+                scale = 1.0
+
+            # Scale logical window points to physical image pixels
+            px_x = int(x * scale)
+            px_y = int(y * scale)
+            px_w = int(w * scale)
+            px_h = int(h * scale)
+
             # Verify geometry is valid (rendered window)
-            if w > 1 and h > 1 and x >= 0 and y >= 0:
-                crop_box = (x, y, x + w, y + h)
+            if px_w > 1 and px_h > 1 and px_x >= 0 and px_y >= 0:
+                crop_box = (px_x, px_y, px_x + px_w, px_y + px_h)
                 # Ensure crop box is within image dimensions
                 img_w, img_h = img.size
                 if crop_box[2] <= img_w and crop_box[3] <= img_h:
