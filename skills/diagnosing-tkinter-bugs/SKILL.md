@@ -5,11 +5,11 @@ description: Diagnose, debug, and troubleshoot Python Tkinter GUI applications. 
 
 # Diagnosing Tkinter Bugs & GUI Observability Harness
 
-This skill provides a systematic 5-phase workflow to diagnose Python Tkinter GUI application errors, layout bugs, event loop deadlocks, and internal application state anomalies.
+This skill provides a systematic 6-phase workflow to diagnose Python Tkinter GUI application errors, layout bugs, event loop deadlocks, and internal application state anomalies.
 
 ---
 
-## 5-Phase Diagnostic Workflow
+## 6-Phase Diagnostic Workflow
 
 ```mermaid
 flowchart TD
@@ -17,6 +17,7 @@ flowchart TD
     B --> C["Phase 3: Widget Hierarchy & Geometry Dump"]
     C --> D["Phase 4: Visual UI Snapshot Inspection"]
     D --> E["Phase 5: GUI State Observability Harness"]
+    E --> F["Phase 6: Interactive GUI Automation"]
 ```
 
 ---
@@ -26,7 +27,7 @@ flowchart TD
 Run the built-in inspector script to detect code-level bugs before launching the app:
 
 ```bash
-python3 /Users/hekote/.gemini/config/skills/diagnosing-tkinter-bugs/scripts/tkinter_inspector.py scan <path_to_tkinter_app.py>
+python3 skills/diagnosing-tkinter-bugs/scripts/tkinter_inspector.py scan <path_to_tkinter_app.py>
 ```
 
 #### Key Anti-Patterns Checked:
@@ -59,8 +60,9 @@ When an exception occurs during runtime:
 ### Phase 3: Widget Hierarchy & Geometry Tree Dump
 
 Inspect the runtime layout metrics of all widgets:
-- Dump `winfo_children()` recursively.
+- Dump `winfo_children()` recursively via `python3 skills/diagnosing-tkinter-bugs/scripts/tkinter_inspector.py dump <app.py>`.
 - Check `winfo_geometry()`, `winfo_x()`, `winfo_y()`, `winfo_width()`, `winfo_height()`.
+- Extract `StringVar`, `IntVar`, `DoubleVar` values via `variables`.
 - Check visibility via `winfo_viewable()`.
 - Identify widgets with `width=0` or `height=0` (clipped or hidden).
 

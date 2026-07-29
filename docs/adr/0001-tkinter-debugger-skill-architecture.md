@@ -14,7 +14,7 @@ Tkinter GUI applications in Python suffer from unique categories of bugs, includ
 We need a structured, reproducible mechanism to diagnose these issues quickly and automatically.
 
 ## Decision
-We will create a specialized agent skill named `diagnosing-tkinter-bugs` located at `/Users/hekote/.gemini/config/skills/diagnosing-tkinter-bugs/`.
+We will create a specialized agent skill named `diagnosing-tkinter-bugs` located at `skills/diagnosing-tkinter-bugs/`.
 
 The skill architecture includes:
 1. **`SKILL.md`**: Systematic 6-phase diagnosis loop (Static anti-pattern check -> Runtime traceback analysis -> Widget hierarchy dump -> Visual snapshot verification -> State & Variable Observability harness -> Interactive GUI Automation).

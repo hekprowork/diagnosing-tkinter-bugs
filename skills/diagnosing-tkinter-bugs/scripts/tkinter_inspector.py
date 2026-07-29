@@ -4,7 +4,7 @@ Tkinter Inspector & Observability Harness
 Part of diagnosing-tkinter-bugs skill.
 
 Features:
-1. AST Static Anti-pattern Scanner (pack/grid mixing, PhotoImage GC loss, loop lambda binding, main thread blocking)
+1. AST Static Anti-pattern Scanner (pack/grid mixing by parent, PhotoImage GC loss, loop lambda binding, main thread blocking)
 2. Widget Hierarchy & Deep State Inspector (winfo_children, winfo_geometry, variables, states)
 3. Window Screenshot Snapshot Generator (macOS screencapture / PIL ImageGrab)
 """
@@ -37,54 +37,71 @@ class TkinterASTScanner:
         return self.issues
 
     def _check_geometry_managers(self):
-        # Maps parent variable name -> set of geometry managers used
-        parent_managers: Dict[str, set] = {}
+        # Maps widget_var_name -> parent_var_name
+        widget_parents: Dict[str, str] = {}
+        # Maps parent_var_name -> list of (manager_name, lineno)
+        parent_managers: Dict[str, List[tuple]] = {}
 
         for node in ast.walk(self.tree):
+            # Track widget instantiations: e.g. btn = tk.Button(frame1, ...)
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                    widget_name = node.targets[0].id
+                    parent_name = "root"
+                    if node.value.args:
+                        first_arg = node.value.args[0]
+                        if isinstance(first_arg, ast.Name):
+                            parent_name = first_arg.id
+                    for kw in node.value.keywords:
+                        if kw.arg == "master" and isinstance(kw.value, ast.Name):
+                            parent_name = kw.value.id
+                    widget_parents[widget_name] = parent_name
+
+            # Track geometry manager calls: e.g. btn.pack() or btn.grid()
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                 method_name = node.func.attr
                 if method_name in ('pack', 'grid'):
-                    # Infer parent widget
-                    parent = "root/unknown"
+                    widget_var = "root"
                     if isinstance(node.func.value, ast.Name):
                         widget_var = node.func.value.id
-                        parent = widget_var
-                    
-                    if parent not in parent_managers:
-                        parent_managers[parent] = set()
-                    parent_managers[parent].add((method_name, getattr(node, 'lineno', 0)))
+                    parent_var = widget_parents.get(widget_var, "root")
 
-        for parent, managers in parent_managers.items():
-            methods = {m[0] for m in managers}
-            if len(methods) > 1:
-                lines = [m[1] for m in managers]
+                    if parent_var not in parent_managers:
+                        parent_managers[parent_var] = []
+                    parent_managers[parent_var].append((method_name, getattr(node, 'lineno', 0)))
+
+        for parent, calls in parent_managers.items():
+            managers = {c[0] for c in calls}
+            if len(managers) > 1:
+                lines = [c[1] for c in calls]
                 self.issues.append({
                     "type": "GEOMETRY_MANAGER_CONFLICT",
                     "severity": "CRITICAL",
-                    "description": f"Parent container '{parent}' mixes pack() and grid() geometry managers.",
+                    "description": f"Parent container '{parent}' has child widgets mixing pack() and grid() geometry managers.",
                     "lines": lines,
                     "suggestion": "Use only pack() or grid() within the same parent frame/window."
                 })
 
     def _check_photoimage_gc(self):
         for node in ast.walk(self.tree):
-            if isinstance(node, ast.Call):
-                func_name = ""
-                if isinstance(node.func, ast.Name):
-                    func_name = node.func.id
-                elif isinstance(node.func, ast.Attribute):
-                    func_name = node.func.attr
-                
-                if "PhotoImage" in func_name:
-                    # Check if assigned to an attribute (self.img = ...) or standalone local variable
-                    lineno = getattr(node, 'lineno', 0)
-                    self.issues.append({
-                        "type": "PHOTOIMAGE_GC_WARNING",
-                        "severity": "WARNING",
-                        "description": f"PhotoImage instantiated at line {lineno}. Ensure reference is kept (e.g. self.image = img or widget.image = img) to prevent garbage collection.",
-                        "lines": [lineno],
-                        "suggestion": "Assign PhotoImage instance to an attribute on self or the widget itself."
-                    })
+            if isinstance(node, ast.Assign):
+                target = node.targets[0] if node.targets else None
+                if isinstance(target, ast.Name):
+                    if isinstance(node.value, ast.Call):
+                        func_name = ""
+                        if isinstance(node.value.func, ast.Name):
+                            func_name = node.value.func.id
+                        elif isinstance(node.value.func, ast.Attribute):
+                            func_name = node.value.func.attr
+                        if "PhotoImage" in func_name:
+                            lineno = getattr(node, 'lineno', 0)
+                            self.issues.append({
+                                "type": "PHOTOIMAGE_GC_WARNING",
+                                "severity": "WARNING",
+                                "description": f"PhotoImage assigned to local variable '{target.id}' at line {lineno}. Ensure reference is kept on an attribute.",
+                                "lines": [lineno],
+                                "suggestion": "Assign PhotoImage instance to an attribute on self or widget (e.g. self.image = img or label.image = img)."
+                            })
 
     def _check_blocking_calls(self):
         for node in ast.walk(self.tree):
@@ -104,7 +121,6 @@ class TkinterASTScanner:
             if isinstance(node, (ast.For, ast.While)):
                 for subnode in ast.walk(node):
                     if isinstance(subnode, ast.Lambda):
-                        # Check if lambda takes parameters with defaults (e.g. lambda i=i: ...)
                         if not subnode.args.defaults and subnode.args.args:
                             lineno = getattr(subnode, 'lineno', 0)
                             self.issues.append({
@@ -149,34 +165,46 @@ class TkinterRuntimeInspector:
             "viewable": bool(widget.winfo_viewable()),
             "state": None,
             "text": None,
+            "variables": {},
             "pack_info": None,
             "grid_info": None,
             "children": []
         }
 
-        # Try extracting state & text
+        # Extract state
         try:
             widget_info["state"] = widget.cget("state")
-        except Exception:
+        except (tk.TclError, AttributeError):
             pass
 
+        # Extract text content
         try:
             if hasattr(widget, "get"):
                 widget_info["text"] = widget.get()
             else:
                 widget_info["text"] = widget.cget("text")
-        except Exception:
+        except (tk.TclError, AttributeError):
             pass
 
-        # Try extracting pack/grid info
+        # Extract control variables (StringVar, IntVar, DoubleVar, BooleanVar)
+        for var_prop in ("textvariable", "variable"):
+            try:
+                var_name = widget.cget(var_prop)
+                if var_name:
+                    val = widget.tk.globalgetvar(var_name)
+                    widget_info["variables"][var_prop] = {"name": str(var_name), "value": str(val)}
+            except (tk.TclError, AttributeError):
+                pass
+
+        # Extract pack/grid layout info
         try:
             widget_info["pack_info"] = {k: str(v) for k, v in widget.pack_info().items()}
-        except Exception:
+        except (tk.TclError, AttributeError):
             pass
 
         try:
             widget_info["grid_info"] = {k: str(v) for k, v in widget.grid_info().items()}
-        except Exception:
+        except (tk.TclError, AttributeError):
             pass
 
         # Recursively inspect children
@@ -193,7 +221,6 @@ class TkinterRuntimeInspector:
     @staticmethod
     def capture_window_screenshot(output_png_path: str) -> bool:
         """Captures window screenshot cross-platform (macOS, Windows, Linux)."""
-        # Try macOS native screencapture
         if sys.platform == "darwin":
             try:
                 file_cmd = ["screencapture", "-x", output_png_path]
@@ -203,7 +230,6 @@ class TkinterRuntimeInspector:
             except Exception:
                 pass
 
-        # Try PIL ImageGrab (Cross-platform: Windows, macOS, Linux with scrot/xclip)
         try:
             from PIL import ImageGrab
             img = ImageGrab.grab()
@@ -244,25 +270,51 @@ class TkinterRuntimeInspector:
 
 
 def main():
-    if len(sys.argv) < 2:
-        print("Usage: python3 tkinter_inspector.py scan <target_file.py>")
-        print("   or: python3 tkinter_inspector.py dump <target_file.py>")
+    if len(sys.argv) < 3:
+        print("Usage: python3 tkinter_inspector.py <scan|dump> <target_file.py>")
         sys.exit(1)
 
     action = sys.argv[1]
+    target_file = sys.argv[2]
 
     if action == "scan":
-        target_file = sys.argv[2]
         scanner = TkinterASTScanner(target_file)
         issues = scanner.scan()
         print(json.dumps({"issues": issues}, indent=2, ensure_ascii=False))
 
     elif action == "dump":
-        target_file = sys.argv[2]
-        print(f"Running AST scan on {target_file}...")
-        scanner = TkinterASTScanner(target_file)
-        issues = scanner.scan()
-        print(json.dumps({"static_scan_issues": issues}, indent=2, ensure_ascii=False))
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("target_app", target_file)
+        if spec is None or spec.loader is None:
+            print(json.dumps({"error": f"Failed to load file: {target_file}"}, indent=2))
+            sys.exit(1)
+
+        module = importlib.util.module_from_spec(spec)
+        orig_mainloop = tk.Tk.mainloop
+        tk.Tk.mainloop = lambda self: None
+
+        try:
+            spec.loader.exec_module(module)
+            root = getattr(module, 'root', None)
+            if root is None:
+                for obj in module.__dict__.values():
+                    if isinstance(obj, tk.Tk):
+                        root = obj
+                        break
+
+            if root is not None:
+                dom_tree = TkinterRuntimeInspector.dump_root(root)
+                print(json.dumps({"widget_tree": dom_tree}, indent=2, ensure_ascii=False))
+            else:
+                print(json.dumps({"error": "No tk.Tk instance found in target file"}, indent=2))
+        except Exception as err:
+            print(json.dumps({"error": f"Error running dump: {err}"}, indent=2))
+        finally:
+            tk.Tk.mainloop = orig_mainloop
+
+    else:
+        print(f"Unknown action: {action}. Use 'scan' or 'dump'.", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
