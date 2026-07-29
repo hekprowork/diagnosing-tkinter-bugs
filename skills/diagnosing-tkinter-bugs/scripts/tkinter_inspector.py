@@ -6,9 +6,10 @@ Part of diagnosing-tkinter-bugs skill.
 Features:
 1. Single-Pass AST Anti-Pattern Visitor (pack/grid mixing by parent, PhotoImage GC loss, loop lambda binding, main thread blocking)
 2. Widget Hierarchy & Deep State Inspector (winfo_children, winfo_geometry, typed variables, states)
-3. Window Screenshot Snapshot Generator (macOS screencapture / PIL ImageGrab)
+3. Window Screenshot Snapshot Generator — Window-Specific Capture (macOS Quartz, Windows PrintWindow) with PIL full-screen fallback
 """
 
+import argparse
 import ast
 import importlib.util
 import json
@@ -297,12 +298,216 @@ class TkinterRuntimeInspector:
         return TkinterRuntimeInspector.inspect_widget(root)
 
     @staticmethod
-    def capture_window_screenshot(output_png_path: str) -> bool:
-        """Captures window screenshot cross-platform (macOS, Windows, Linux)."""
+    def capture_window_screenshot(
+        output_png_path: str,
+        root: Optional[tk.Tk] = None,
+    ) -> bool:
+        """Capture a screenshot of the Tkinter window and save it as PNG.
+
+        When ``root`` is provided, uses a platform-specific compositor API to
+        capture only the target window's pixels without requiring it to be in
+        the foreground (Window-Specific Screenshot Capture — see ADR 0002):
+
+        - **macOS**: ``pyobjc-framework-AppKit`` + ``pyobjc-framework-Quartz``
+          (``CGWindowListCreateImage``).
+        - **Windows**: ``pywin32`` ``PrintWindow``.
+        - **Linux**: Full-screen PIL ``ImageGrab`` fallback (xwd is
+          window-manager-dependent and unreliable).
+
+        When ``root`` is ``None`` or the required dependency is absent, falls
+        back to the full-screen PIL / ``screencapture`` path and prints an
+        actionable ``pip install`` hint to stderr.
+
+        Args:
+            output_png_path: Destination path for the PNG file.
+            root: Live ``tk.Tk`` instance. Pass ``None`` for full-screen
+                  fallback (backward-compatible behaviour).
+
+        Returns:
+            ``True`` if the PNG file was successfully written, ``False``
+            otherwise.
+        """
+        if root is not None:
+            if sys.platform == "darwin":
+                result = TkinterRuntimeInspector._capture_macos(output_png_path, root)
+                if result is not None:
+                    return result
+            elif sys.platform == "win32":
+                result = TkinterRuntimeInspector._capture_windows(output_png_path, root)
+                if result is not None:
+                    return result
+            else:
+                # Linux / X11: xwd reliability is WM-dependent; use full-screen fallback.
+                print(
+                    "[tkinter_inspector] Window-specific capture is not available on "
+                    "Linux/X11 (xwd reliability is window-manager-dependent).\n"
+                    "Using full-screen PIL fallback. For true window-specific capture, "
+                    "run your app inside Xvfb.",
+                    file=sys.stderr,
+                )
+
+        return TkinterRuntimeInspector._capture_fullscreen(output_png_path)
+
+    # ------------------------------------------------------------------
+    # Platform-specific capture helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _capture_macos(
+        output_png_path: str, root: tk.Tk
+    ) -> Optional[bool]:
+        """macOS window-specific capture via Quartz CGWindowListCreateImage.
+
+        Returns ``True``/``False`` on success/failure, or ``None`` if the
+        required pyobjc dependencies are absent (caller should fallback).
+        """
+        if (
+            importlib.util.find_spec("AppKit") is None
+            or importlib.util.find_spec("Quartz") is None
+        ):
+            print(
+                "[tkinter_inspector] Window-specific capture on macOS requires:\n"
+                "  pip install pyobjc-framework-AppKit pyobjc-framework-Quartz\n"
+                "Falling back to full-screen capture.",
+                file=sys.stderr,
+            )
+            return None
+
+        try:
+            import AppKit  # type: ignore[import]
+            import Quartz  # type: ignore[import]
+
+            ns_view_id = root.winfo_id()
+            cg_window_id: Optional[int] = None
+
+            # Walk NSApp windows to find the NSWindow whose contentView
+            # matches the NSView ID returned by winfo_id().
+            for ns_window in AppKit.NSApp.windows():
+                content_view = ns_window.contentView()
+                if content_view is not None and int(content_view) == ns_view_id:
+                    cg_window_id = ns_window.windowNumber()
+                    break
+
+            if cg_window_id is None:
+                print(
+                    "[tkinter_inspector] Could not resolve CGWindowID for root window. "
+                    "Falling back to full-screen capture.",
+                    file=sys.stderr,
+                )
+                return None
+
+            cg_image = Quartz.CGWindowListCreateImage(
+                Quartz.CGRectNull,
+                Quartz.kCGWindowListOptionIncludingWindow,
+                cg_window_id,
+                Quartz.kCGWindowImageDefault,
+            )
+            if cg_image is None:
+                print(
+                    "[tkinter_inspector] CGWindowListCreateImage returned None. "
+                    "Check Screen Recording permission in System Settings → "
+                    "Privacy & Security → Screen & System Audio Recording.",
+                    file=sys.stderr,
+                )
+                return False
+
+            bitmap_rep = (
+                AppKit.NSBitmapImageRep.alloc().initWithCGImage_(cg_image)
+            )
+            png_data = bitmap_rep.representationUsingType_properties_(
+                AppKit.NSBitmapImageFileTypePNG, None
+            )
+            png_data.writeToFile_atomically_(output_png_path, True)
+            return os.path.exists(output_png_path)
+
+        except Exception as exc:
+            print(
+                f"[tkinter_inspector] macOS window capture failed: {exc}. "
+                "Falling back to full-screen capture.",
+                file=sys.stderr,
+            )
+            return None
+
+    @staticmethod
+    def _capture_windows(
+        output_png_path: str, root: tk.Tk
+    ) -> Optional[bool]:
+        """Windows window-specific capture via PrintWindow.
+
+        Returns ``True``/``False`` on success/failure, or ``None`` if
+        ``pywin32`` is absent (caller should fallback).
+        """
+        if importlib.util.find_spec("win32gui") is None:
+            print(
+                "[tkinter_inspector] Window-specific capture on Windows requires:\n"
+                "  pip install pywin32\n"
+                "Falling back to full-screen capture.",
+                file=sys.stderr,
+            )
+            return None
+
+        try:
+            import win32gui  # type: ignore[import]
+            import win32ui   # type: ignore[import]
+            from ctypes import windll
+            from PIL import Image
+
+            hwnd = root.winfo_id()
+            left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+            width = right - left
+            height = bottom - top
+
+            hwnd_dc = win32gui.GetWindowDC(hwnd)
+            mfc_dc = win32ui.CreateDCFromHandle(hwnd_dc)
+            save_dc = mfc_dc.CreateCompatibleDC()
+            save_bitmap = win32ui.CreateBitmap()
+            save_bitmap.CreateCompatibleBitmap(mfc_dc, width, height)
+            save_dc.SelectObject(save_bitmap)
+
+            # PrintWindow sends WM_PRINT — window renders without focus.
+            success = windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 0)
+
+            bmpinfo = save_bitmap.GetInfo()
+            bmpstr = save_bitmap.GetBitmapBits(True)
+            img = Image.frombuffer(
+                "RGB",
+                (bmpinfo["bmWidth"], bmpinfo["bmHeight"]),
+                bmpstr, "raw", "BGRX", 0, 1,
+            )
+
+            win32gui.DeleteObject(save_bitmap.GetHandle())
+            save_dc.DeleteDC()
+            mfc_dc.DeleteDC()
+            win32gui.ReleaseDC(hwnd, hwnd_dc)
+
+            if success:
+                img.save(output_png_path)
+                return os.path.exists(output_png_path)
+            print(
+                "[tkinter_inspector] PrintWindow returned failure code. "
+                "Falling back to full-screen capture.",
+                file=sys.stderr,
+            )
+            return None
+
+        except Exception as exc:
+            print(
+                f"[tkinter_inspector] Windows window capture failed: {exc}. "
+                "Falling back to full-screen capture.",
+                file=sys.stderr,
+            )
+            return None
+
+    @staticmethod
+    def _capture_fullscreen(output_png_path: str) -> bool:
+        """Full-screen fallback: macOS screencapture or PIL ImageGrab."""
         if sys.platform == "darwin":
             try:
-                file_cmd = ["screencapture", "-x", output_png_path]
-                res = subprocess.run(file_cmd, capture_output=True, text=True)
+                res = subprocess.run(
+                    ["screencapture", "-x", output_png_path],
+                    capture_output=True,
+                    text=True,
+                )
                 if res.returncode == 0 and os.path.exists(output_png_path):
                     return True
             except Exception:
@@ -313,8 +518,8 @@ class TkinterRuntimeInspector:
             img = ImageGrab.grab()
             img.save(output_png_path)
             return os.path.exists(output_png_path)
-        except Exception as e:
-            print(f"Screenshot fallback failed: {e}", file=sys.stderr)
+        except Exception as exc:
+            print(f"[tkinter_inspector] Screenshot fallback failed: {exc}", file=sys.stderr)
             return False
 
     @staticmethod
@@ -347,37 +552,83 @@ class TkinterRuntimeInspector:
         return True
 
 
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="tkinter_inspector",
+        description="Tkinter Inspector & Observability Harness",
+    )
+    subparsers = parser.add_subparsers(dest="action", metavar="ACTION")
+
+    # --- scan ---
+    scan_p = subparsers.add_parser(
+        "scan",
+        help="Static AST scan for Tkinter anti-patterns",
+    )
+    scan_p.add_argument("target_file", metavar="TARGET_FILE", help="Python source file to scan")
+
+    # --- dump ---
+    dump_p = subparsers.add_parser(
+        "dump",
+        help="Runtime widget-tree dump (loads and runs the target module)",
+    )
+    dump_p.add_argument("target_file", metavar="TARGET_FILE", help="Python source file to load")
+    dump_p.add_argument(
+        "--screenshot",
+        metavar="OUTPUT_PNG",
+        default=None,
+        help="Also capture a window-specific screenshot and save to OUTPUT_PNG",
+    )
+
+    return parser
+
+
 def main():
-    if len(sys.argv) < 3:
-        print("Usage: python3 tkinter_inspector.py <scan|dump> <target_file.py>")
+    parser = _build_arg_parser()
+    args = parser.parse_args()
+
+    if args.action is None:
+        parser.print_help()
         sys.exit(1)
 
-    action = sys.argv[1]
-    target_file = sys.argv[2]
+    target_file = args.target_file
 
     if not os.path.exists(target_file):
-        print(json.dumps({"error": f"Target file not found: '{target_file}'"}, indent=2, ensure_ascii=False))
+        print(
+            json.dumps(
+                {"error": f"Target file not found: '{target_file}'"},
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
         sys.exit(1)
 
     try:
-        if action == "scan":
+        if args.action == "scan":
             scanner = TkinterASTScanner(target_file)
             issues = scanner.scan()
             print(json.dumps({"issues": issues}, indent=2, ensure_ascii=False))
 
-        elif action == "dump":
+        elif args.action == "dump":
             spec = importlib.util.spec_from_file_location("target_app", target_file)
             if spec is None or spec.loader is None:
-                print(json.dumps({"error": f"Failed to load module from '{target_file}'"}, indent=2, ensure_ascii=False))
+                print(
+                    json.dumps(
+                        {"error": f"Failed to load module from '{target_file}'"},
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
                 sys.exit(1)
 
             module = importlib.util.module_from_spec(spec)
             orig_mainloop = tk.Tk.mainloop
-            tk.Tk.mainloop = lambda self: None
+            tk.Tk.mainloop = lambda self: None  # type: ignore[method-assign]
 
             try:
                 spec.loader.exec_module(module)
-                root = getattr(module, 'root', None)
+                root = getattr(module, "root", None)
                 if root is None:
                     for obj in module.__dict__.values():
                         if isinstance(obj, tk.Tk):
@@ -387,20 +638,36 @@ def main():
                 if root is not None:
                     dom_tree = TkinterRuntimeInspector.dump_root(root)
                     print(json.dumps({"widget_tree": dom_tree}, indent=2, ensure_ascii=False))
-                else:
-                    print(json.dumps({"error": "No tk.Tk instance found in target file"}, indent=2, ensure_ascii=False))
-            finally:
-                tk.Tk.mainloop = orig_mainloop
 
-        else:
-            print(f"Unknown action '{action}'. Use 'scan' or 'dump'.", file=sys.stderr)
-            sys.exit(1)
+                    if args.screenshot:
+                        ok = TkinterRuntimeInspector.capture_window_screenshot(
+                            args.screenshot, root=root
+                        )
+                        if not ok:
+                            print(
+                                f"[tkinter_inspector] Screenshot was not written to '{args.screenshot}'.",
+                                file=sys.stderr,
+                            )
+                else:
+                    print(
+                        json.dumps(
+                            {"error": "No tk.Tk instance found in target file"},
+                            indent=2,
+                            ensure_ascii=False,
+                        )
+                    )
+            finally:
+                tk.Tk.mainloop = orig_mainloop  # type: ignore[method-assign]
 
     except SyntaxError as syn_err:
-        print(json.dumps({"error": f"Syntax error in target file: {syn_err}"}, indent=2, ensure_ascii=False))
+        print(
+            json.dumps({"error": f"Syntax error in target file: {syn_err}"}, indent=2, ensure_ascii=False)
+        )
         sys.exit(1)
     except Exception as err:
-        print(json.dumps({"error": f"Execution error: {err}"}, indent=2, ensure_ascii=False))
+        print(
+            json.dumps({"error": f"Execution error: {err}"}, indent=2, ensure_ascii=False)
+        )
         sys.exit(1)
 
 
